@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   View, Text, TextInput, Button, Alert, StyleSheet, Platform,
-  FlatList, Image, TouchableOpacity, ScrollView
+  FlatList, Image, TouchableOpacity, ScrollView, Modal
 } from 'react-native';
+import { WebView } from 'react-native-webview';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   createUserWithEmailAndPassword, signInWithEmailAndPassword,
@@ -12,6 +13,8 @@ import {
   doc, setDoc, onSnapshot, collection, addDoc, query, where, serverTimestamp
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import * as Notifications from 'expo-notifications';
+import Constants from 'expo-constants';
 import RazorpayCheckout from './RazorpayCheckout';
 
 const API = 'https://admin-blue-kappa-19.vercel.app/api';
@@ -42,6 +45,71 @@ function Main() {
   const [tab, setTab] = useState('shop');
 
   useEffect(() => onAuthStateChanged(auth, setUser), []);
+
+  // Register this signed-in user's Android device for order push notifications.
+    // Register this signed-in user's Android device for order push notifications.
+  useEffect(() => {
+    if (!user || Platform.OS === 'web') return;
+
+    let cancelled = false;
+
+    const registerPushToken = async () => {
+      try {
+        await Notifications.setNotificationChannelAsync('default', {
+          name: 'Order updates',
+          importance: Notifications.AndroidImportance.MAX,
+          vibrationPattern: [0, 250, 250, 250],
+          lightColor: '#0284c7',
+        });
+
+        const { status: existingStatus } = await Notifications.getPermissionsAsync();
+        let finalStatus = existingStatus;
+
+        if (existingStatus !== 'granted') {
+          const { status } = await Notifications.requestPermissionsAsync();
+          finalStatus = status;
+        }
+
+        if (finalStatus !== 'granted') {
+          Alert.alert('Push', 'Notification permission not granted');
+          return;
+        }
+
+        const projectId =
+          Constants?.expoConfig?.extra?.eas?.projectId ??
+          Constants?.easConfig?.projectId;
+
+        if (!projectId) {
+          throw new Error('EAS project ID was not found in app.json.');
+        }
+
+        const expoPushToken = (
+          await Notifications.getExpoPushTokenAsync({ projectId })
+        ).data;
+
+        if (cancelled) return;
+
+        await setDoc(
+          doc(db, 'users', user.uid),
+          {
+            expoPushToken,
+            pushTokenUpdatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        Alert.alert('Push', 'Token saved');
+      } catch (error) {
+        Alert.alert('Push setup error', String(error?.message || error));
+      }
+    };
+
+    registerPushToken();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
 
   useEffect(() => {
     if (!user) {
@@ -212,11 +280,77 @@ function Shop({ products, priceOf, addToCart, dealerApproved }) {
       />
     </View>
   );
+}/* ---------------- MAP ADDRESS PICKER (OpenStreetMap, free) ---------------- */
+const mapHtml = (lat, lng) => `<!DOCTYPE html><html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>html,body,#map{height:100%;margin:0}</style></head><body><div id="map"></div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+var map = L.map('map').setView([${lat}, ${lng}], 14);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  { maxZoom: 19, attribution: '&copy; OpenStreetMap' }).addTo(map);
+var marker = L.marker([${lat}, ${lng}]).addTo(map);
+map.on('click', function (e) {
+  marker.setLatLng(e.latlng);
+  window.ReactNativeWebView.postMessage(JSON.stringify({ lat: e.latlng.lat, lng: e.latlng.lng }));
+});
+</script></body></html>`;
+
+function MapPicker({ visible, onClose, onPick }) {
+  const insets = useSafeAreaInsets();
+  const [picked, setPicked] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  const reverse = async (lat, lng) => {
+    setBusy(true);
+    let address = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    try {
+      const r = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat}&lon=${lng}`,
+        { headers: { 'Accept-Language': 'en', 'User-Agent': 'WaterPurifierStore/1.0' } }
+      );
+      const j = await r.json();
+      if (j.display_name) address = j.display_name;
+    } catch (e) {
+      // keep the coordinates as the address if lookup fails
+    }
+    setPicked({ lat, lng, address });
+    setBusy(false);
+  };
+
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+      <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: '#fff' }}>
+        <Text style={[s.title, { padding: 12 }]}>Tap the map to pick your address</Text>
+        <WebView
+          style={{ flex: 1 }}
+          originWhitelist={['*']}
+          javaScriptEnabled
+          source={{ html: mapHtml(13.0827, 80.2707), baseUrl: 'https://admin-blue-kappa-19.vercel.app' }}
+          onMessage={(e) => {
+            try {
+              const { lat, lng } = JSON.parse(e.nativeEvent.data);
+              reverse(lat, lng);
+            } catch (err) {}
+          }}
+        />
+        <View style={{ padding: 12, gap: 8, paddingBottom: insets.bottom + 12 }}>
+          <Text>{busy ? 'Finding address...' : picked ? picked.address : 'No location selected yet'}</Text>
+          <Button title="Use this address" disabled={!picked}
+            onPress={() => { onPick(picked); onClose(); }} />
+          <Button title="Close" color="#64748b" onPress={onClose} />
+        </View>
+      </View>
+    </Modal>
+  );
 }
 
 /* ---------------- CART + CHECKOUT ---------------- */
 function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrders }) {
   const [address, setAddress] = useState('');
+  const [loc, setLoc] = useState(null);
+  const [mapOpen, setMapOpen] = useState(false);
   const [placing, setPlacing] = useState(false);
   const [rzpOrder, setRzpOrder] = useState(null);
   const [showRzp, setShowRzp] = useState(false);
@@ -225,6 +359,13 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
     .map(([id, qty]) => ({ product: products.find((p) => p.id === id), qty }))
     .filter((l) => l.product);
   const total = lines.reduce((sum, l) => sum + priceOf(l.product) * l.qty, 0);
+
+  const openMap = () => {
+    if (Platform.OS === 'web') {
+      return Alert.alert('Map works on the Android app', 'Open the APK on your phone.');
+    }
+    setMapOpen(true);
+  };
 
   // Step 1: create a Razorpay order on the Vercel backend, then open checkout
   const startPayment = async () => {
@@ -275,6 +416,8 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
         })),
         total,
         address: address.trim(),
+        lat: loc?.lat ?? null,
+        lng: loc?.lng ?? null,
         status: 'placed',
         paymentStatus: 'paid',
         razorpayPaymentId: payment.razorpay_payment_id,
@@ -283,6 +426,7 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
       });
       clear();
       setAddress('');
+      setLoc(null);
       setRzpOrder(null);
       Alert.alert('Payment successful', 'Your order has been placed!');
       goOrders();
@@ -318,13 +462,21 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
         {lines.length > 0 && (
           <>
             <Text style={s.total}>Total: ₹{total}</Text>
+            <Button title="Pick address on map" onPress={openMap} color="#0f766e" />
             <TextInput style={[s.input, { minHeight: 70 }]} placeholder="Delivery address"
               value={address} onChangeText={setAddress} multiline />
+            {loc && <Text style={s.muted}>Map location saved ({loc.lat.toFixed(4)}, {loc.lng.toFixed(4)})</Text>}
             <Button title={placing ? 'Please wait...' : `Pay ₹${total} & Place Order`}
               onPress={startPayment} disabled={placing} />
           </>
         )}
       </ScrollView>
+
+      <MapPicker
+        visible={mapOpen}
+        onClose={() => setMapOpen(false)}
+        onPick={(p) => { setAddress(p.address); setLoc({ lat: p.lat, lng: p.lng }); }}
+      />
 
       <RazorpayCheckout
         visible={showRzp}
@@ -335,8 +487,7 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
       />
     </>
   );
-}
-/* ---------------- ORDER HISTORY ---------------- */
+}/* ---------------- ORDER HISTORY ---------------- */
 function Orders({ orders }) {
   return (
     <FlatList
@@ -359,6 +510,7 @@ function Orders({ orders }) {
           <Text style={s.price}>Total: ₹{item.total}</Text>
           <Text style={s.status}>Status: {item.status}</Text>
           <Text style={s.muted}>Payment: {item.paymentStatus}</Text>
+          {!!item.address && <Text style={s.muted}>Deliver to: {item.address}</Text>}
         </View>
       )}
     />

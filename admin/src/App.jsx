@@ -41,6 +41,23 @@ const sendStatusEmail = async (toEmail, orderId, status) => {
     return false
   }
 }
+const sendPush = async (token, orderId, status) => {
+  try {
+    const res = await fetch('https://admin-blue-kappa-19.vercel.app/api/notify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token,
+        title: 'Order update',
+        body: `Your order is now ${status}.`
+      })
+    })
+    return res.ok
+  } catch (err) {
+    console.error('Push failed', err)
+    return false
+  }
+}
 
 function App() {
   const [user, setUser] = useState(null)
@@ -174,26 +191,30 @@ function App() {
     }
   }
 
-  const updateStatus = async (collectionName, id, status) => {
+    const updateStatus = async (collectionName, id, status) => {
     try {
       setError('')
       await updateDoc(doc(db, collectionName, id), { status })
 
-      // Email the customer when an order status changes
+      // Email + push the customer when an order status changes
       if (collectionName === 'orders') {
         const order = orders.find((o) => o.id === id)
+        let msg = `Order ${status}.`
         if (order?.customerEmail) {
           const sent = await sendStatusEmail(order.customerEmail, id, status)
-          setNotice(sent
-            ? `Order ${status}. Email sent to ${order.customerEmail}.`
-            : `Order ${status}. (Email could not be sent.)`)
+          msg += sent ? ` Email sent to ${order.customerEmail}.` : ' (Email could not be sent.)'
         }
+        const owner = users.find((u) => u.id === order?.uid)
+        if (owner?.expoPushToken) {
+          const pushed = await sendPush(owner.expoPushToken, id, status)
+          msg += pushed ? ' Push sent.' : ' (Push could not be sent.)'
+        }
+        setNotice(msg)
       }
     } catch (err) {
       setError(`Update failed: ${err.code || 'ERROR'} - ${err.message}`)
     }
   }
-
   const loadSamples = async () => {
     try {
       setError('')
