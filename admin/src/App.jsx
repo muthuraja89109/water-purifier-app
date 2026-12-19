@@ -15,6 +15,33 @@ const emptyProduct = {
   retailPrice: '', wholesalePrice: '', imageUrl: ''
 }
 
+// EmailJS (free): sends an email to the customer when the order status changes
+const EMAILJS = {
+  serviceId: 'service_v3c5yci',
+  templateId: 'template_yr2fwcs',
+  publicKey: 'CTjSzYjpzLeOK3qks'
+}
+
+const sendStatusEmail = async (toEmail, orderId, status) => {
+  try {
+    const res = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        service_id: EMAILJS.serviceId,
+        template_id: EMAILJS.templateId,
+        user_id: EMAILJS.publicKey,
+        template_params: { to_email: toEmail, order_id: orderId, status }
+      })
+    })
+    if (!res.ok) console.error('EmailJS error:', res.status, await res.text())
+    return res.ok
+  } catch (err) {
+    console.error('Email failed', err)
+    return false
+  }
+}
+
 function App() {
   const [user, setUser] = useState(null)
   const [isAdmin, setIsAdmin] = useState(false)
@@ -151,6 +178,17 @@ function App() {
     try {
       setError('')
       await updateDoc(doc(db, collectionName, id), { status })
+
+      // Email the customer when an order status changes
+      if (collectionName === 'orders') {
+        const order = orders.find((o) => o.id === id)
+        if (order?.customerEmail) {
+          const sent = await sendStatusEmail(order.customerEmail, id, status)
+          setNotice(sent
+            ? `Order ${status}. Email sent to ${order.customerEmail}.`
+            : `Order ${status}. (Email could not be sent.)`)
+        }
+      }
     } catch (err) {
       setError(`Update failed: ${err.code || 'ERROR'} - ${err.message}`)
     }
