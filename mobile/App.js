@@ -12,6 +12,9 @@ import {
   doc, setDoc, onSnapshot, collection, addDoc, query, where, serverTimestamp
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
+import RazorpayCheckout from './RazorpayCheckout';
+
+const API = 'https://admin-blue-kappa-19.vercel.app/api';
 
 if (Platform.OS === 'web') {
   Alert.alert = (title, message) => window.alert(title + '\n' + (message || ''));
@@ -215,17 +218,51 @@ function Shop({ products, priceOf, addToCart, dealerApproved }) {
 function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrders }) {
   const [address, setAddress] = useState('');
   const [placing, setPlacing] = useState(false);
+  const [rzpOrder, setRzpOrder] = useState(null);
+  const [showRzp, setShowRzp] = useState(false);
 
   const lines = Object.entries(cart)
     .map(([id, qty]) => ({ product: products.find((p) => p.id === id), qty }))
     .filter((l) => l.product);
   const total = lines.reduce((sum, l) => sum + priceOf(l.product) * l.qty, 0);
 
-  const placeOrder = async () => {
+  // Step 1: create a Razorpay order on the Vercel backend, then open checkout
+  const startPayment = async () => {
     if (lines.length === 0) return Alert.alert('Cart is empty');
     if (!address.trim()) return Alert.alert('Enter a delivery address');
+    if (Platform.OS === 'web') {
+      return Alert.alert('Payment works on the Android app', 'Open this in Expo Go on your phone.');
+    }
     setPlacing(true);
     try {
+      const r = await fetch(`${API}/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ amount: total, receipt: `rcpt_${Date.now()}` })
+      });
+      const data = await r.json();
+      if (!r.ok || !data.orderId) throw new Error(data.error || 'Could not start payment');
+      setRzpOrder(data);
+      setShowRzp(true);
+    } catch (e) {
+      Alert.alert('Payment error', e.message);
+    } finally {
+      setPlacing(false);
+    }
+  };
+
+  // Step 2: payment done -> verify signature -> save paid order to Firestore
+  const onPaid = async (payment) => {
+    setShowRzp(false);
+    setPlacing(true);
+    try {
+      const v = await fetch(`${API}/verify-payment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payment)
+      }).then((x) => x.json());
+      if (!v.verified) throw new Error('Payment verification failed');
+
       await addDoc(collection(db, 'orders'), {
         uid: user.uid,
         customerEmail: user.email,
@@ -239,12 +276,15 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
         total,
         address: address.trim(),
         status: 'placed',
-        paymentStatus: 'pending',
+        paymentStatus: 'paid',
+        razorpayPaymentId: payment.razorpay_payment_id,
+        razorpayOrderId: payment.razorpay_order_id,
         createdAt: serverTimestamp()
       });
       clear();
       setAddress('');
-      Alert.alert('Order placed', 'Thank you!');
+      setRzpOrder(null);
+      Alert.alert('Payment successful', 'Your order has been placed!');
       goOrders();
     } catch (e) {
       Alert.alert('Order failed', e.message);
@@ -254,39 +294,48 @@ function Cart({ products, cart, priceOf, changeQty, user, profile, clear, goOrde
   };
 
   return (
-    <ScrollView contentContainerStyle={{ padding: 12, gap: 10 }} keyboardShouldPersistTaps="handled">
-      <Text style={s.title}>Your Cart</Text>
-      {lines.length === 0 && <Text style={s.empty}>Your cart is empty.</Text>}
+    <>
+      <ScrollView contentContainerStyle={{ padding: 12, gap: 10 }} keyboardShouldPersistTaps="handled">
+        <Text style={s.title}>Your Cart</Text>
+        {lines.length === 0 && <Text style={s.empty}>Your cart is empty.</Text>}
 
-      {lines.map(({ product, qty }) => (
-        <View key={product.id} style={s.card}>
-          <Image source={{ uri: product.imageUrl }} style={s.cardImageSmall} />
-          <View style={{ flex: 1 }}>
-            <Text style={s.cardTitle}>{product.name}</Text>
-            <Text style={s.price}>₹{priceOf(product)} x {qty}</Text>
-            <View style={s.row}>
-              <Button title="-" onPress={() => changeQty(product.id, qty - 1)} />
-              <Text style={s.qty}>{qty}</Text>
-              <Button title="+" onPress={() => changeQty(product.id, qty + 1)} />
-              <Button title="Remove" color="#dc2626" onPress={() => changeQty(product.id, 0)} />
+        {lines.map(({ product, qty }) => (
+          <View key={product.id} style={s.card}>
+            <Image source={{ uri: product.imageUrl }} style={s.cardImageSmall} />
+            <View style={{ flex: 1 }}>
+              <Text style={s.cardTitle}>{product.name}</Text>
+              <Text style={s.price}>₹{priceOf(product)} x {qty}</Text>
+              <View style={s.row}>
+                <Button title="-" onPress={() => changeQty(product.id, qty - 1)} />
+                <Text style={s.qty}>{qty}</Text>
+                <Button title="+" onPress={() => changeQty(product.id, qty + 1)} />
+                <Button title="Remove" color="#dc2626" onPress={() => changeQty(product.id, 0)} />
+              </View>
             </View>
           </View>
-        </View>
-      ))}
+        ))}
 
-      {lines.length > 0 && (
-        <>
-          <Text style={s.total}>Total: ₹{total}</Text>
-          <TextInput style={[s.input, { minHeight: 70 }]} placeholder="Delivery address"
-            value={address} onChangeText={setAddress} multiline />
-          <Button title={placing ? 'Placing order...' : 'Place Order'} onPress={placeOrder}
-            disabled={placing} />
-        </>
-      )}
-    </ScrollView>
+        {lines.length > 0 && (
+          <>
+            <Text style={s.total}>Total: ₹{total}</Text>
+            <TextInput style={[s.input, { minHeight: 70 }]} placeholder="Delivery address"
+              value={address} onChangeText={setAddress} multiline />
+            <Button title={placing ? 'Please wait...' : `Pay ₹${total} & Place Order`}
+              onPress={startPayment} disabled={placing} />
+          </>
+        )}
+      </ScrollView>
+
+      <RazorpayCheckout
+        visible={showRzp}
+        order={rzpOrder}
+        user={{ email: user.email }}
+        onSuccess={onPaid}
+        onCancel={() => setShowRzp(false)}
+      />
+    </>
   );
 }
-
 /* ---------------- ORDER HISTORY ---------------- */
 function Orders({ orders }) {
   return (
@@ -309,6 +358,7 @@ function Orders({ orders }) {
           ))}
           <Text style={s.price}>Total: ₹{item.total}</Text>
           <Text style={s.status}>Status: {item.status}</Text>
+          <Text style={s.muted}>Payment: {item.paymentStatus}</Text>
         </View>
       )}
     />
