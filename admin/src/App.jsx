@@ -99,20 +99,24 @@ function App() {
   useEffect(() => {
     if (!user || !isAdmin) return
 
-    const listen = (name, setter, sort) =>
-      onSnapshot(
+    const listen = (name, setter, sort, onNew) => {
+      let first = true
+      return onSnapshot(
         collection(db, name),
         (snap) => {
           const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }))
           setter(sort ? rows.sort(sort) : rows)
+          if (onNew && !first && snap.docChanges().some((c) => c.type === 'added')) onNew()
+          first = false
         },
         (err) => setError(`${name} error: ${err.code || 'ERROR'} - ${err.message}`)
       )
+    }
 
     const stops = [
       listen('users', setUsers),
       listen('products', setProducts),
-      listen('orders', setOrders, byNewest),
+      listen('orders', setOrders, byNewest, () => setNotice('New order received!')),
       listen('services', setServices, byNewest)
     ]
 
@@ -355,7 +359,10 @@ function App() {
               <div className="table-wrap">
                 <table>
                   <thead>
-                    <tr><th>Order ID</th><th>Customer</th><th>Type</th><th>Total</th><th>Status</th></tr>
+                    <tr>
+                      <th>Order ID</th><th>Customer</th><th>Type</th><th>Items</th>
+                      <th>Total</th><th>Payment</th><th>Address</th><th>Status</th>
+                    </tr>
                   </thead>
                   <tbody>
                     {orders.map((o) => (
@@ -363,7 +370,15 @@ function App() {
                         <td><code>{o.id}</code></td>
                         <td>{o.customerEmail}</td>
                         <td>{o.role === 'dealer' ? 'Dealer (bulk)' : 'Customer'}</td>
+                        <td>{o.items?.map((i) => `${i.name} x${i.qty}`).join(', ')}</td>
                         <td>₹{o.total}</td>
+                        <td>
+                          <span className={`status ${o.paymentStatus === 'paid' ? 'approved' : 'pending'}`}>
+                            {o.paymentStatus || 'pending'}
+                          </span>
+                          {o.razorpayPaymentId && <small>{o.razorpayPaymentId}</small>}
+                        </td>
+                        <td>{o.address}</td>
                         <td>
                           <select value={o.status || 'placed'}
                             onChange={(e) => updateStatus('orders', o.id, e.target.value)}>
