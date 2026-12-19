@@ -1,0 +1,10 @@
+node_modules/
+.env
+.env.local
+*.log
+.expo/
+.claude/
+*.backup
+*.sdk58-backup
+dist/
+web-build/
